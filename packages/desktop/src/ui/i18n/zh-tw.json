@@ -91,6 +91,7 @@
  "Discard": "捨棄",
  "{count} rows, more available": "{count} 列，還有更多",
  "{count} rows": "{count} 列",
+ "Set to now": "設為現在時間",
  "Set NULL": "設為 NULL",
  "Restore row": "還原此列",
  "Delete row": "刪除此列",

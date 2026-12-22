@@ -189,8 +189,7 @@ pub fn cell_area<D: Selectable>(
     picked: bool,
     cx: &mut Context<TableState<D>>,
 ) -> ContextMenu<Div> {
-    let grid = cx.weak_entity();
-    div()
+    let cell = div()
         .size_full()
         .flex()
         .items_center()
@@ -241,15 +240,27 @@ pub fn cell_area<D: Selectable>(
             if let Some((row, col)) = table.delegate_mut().selection_mut().drag((row, col)) {
                 table.set_selected_cell(row, col, cx);
             }
-        }))
-        // The table's own menu never opens on a selectable cell: its cell
-        // right-click stops the event before the menu sees it.
-        .context_menu(move |menu, window, cx| match grid.upgrade() {
-            Some(grid) => grid.update(cx, |table, cx| {
-                table.delegate_mut().context_menu(row, menu, window, cx)
-            }),
-            None => menu,
-        })
+        }));
+    grid_menu(cell, row, cx)
+}
+
+/// Opens the grid's menu on a right-click of `cell`. Every state of a cell
+/// goes through here: the open menu is kept by where it was created, so it
+/// stays when the cell turns from an input back into text.
+pub fn grid_menu<D: Selectable>(
+    cell: Div,
+    row: usize,
+    cx: &mut Context<TableState<D>>,
+) -> ContextMenu<Div> {
+    let grid = cx.weak_entity();
+    // The table's own menu never opens on a selectable cell: its cell
+    // right-click stops the event before the menu sees it.
+    cell.context_menu(move |menu, window, cx| match grid.upgrade() {
+        Some(grid) => grid.update(cx, |table, cx| {
+            table.delegate_mut().context_menu(row, menu, window, cx)
+        }),
+        None => menu,
+    })
 }
 
 /// Keeps the picked cells in step with what the table selects from the

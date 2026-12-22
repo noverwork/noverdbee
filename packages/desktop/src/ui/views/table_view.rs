@@ -149,6 +149,26 @@ fn imported_rows(columns: &[String], lines: &[Vec<Value>]) -> Result<Vec<Row>, S
         .collect()
 }
 
+/// `now` as a column of `type_name` takes it, or `None` when the column does
+/// not hold a time. In UTC, like SQLite's `CURRENT_TIMESTAMP`; types with a
+/// time zone get the offset, so they mean the same instant anywhere.
+fn now_as(type_name: &str, now: chrono::DateTime<chrono::Utc>) -> Value {
+    let name = type_name.to_lowercase();
+    let base = name.split([' ', '(']).next().unwrap_or_default();
+    let format = match base {
+        "date" => "%Y-%m-%d",
+        "time" | "timetz" => "%H:%M:%S",
+        "datetime" | "timestamp" | "timestamptz" => "%Y-%m-%d %H:%M:%S",
+        _ => return None,
+    };
+    let zoned = base.ends_with("tz") || name.contains("with time zone");
+    Some(format!(
+        "{}{}",
+        now.format(format),
+        if zoned { "+00" } else { "" }
+    ))
+}
+
 /// Why a save must be rolled back, if it must. Every staged statement has to
 /// change exactly the one row it was written for.
 fn save_failure(results: &[StatementResult], expected: usize) -> Option<String> {
@@ -206,6 +226,31 @@ impl EditGrid {
             row.edits.remove(&column);
         } else {
             row.edits.insert(column, value);
+        }
+    }
+
+    /// Stages for each of `cells` what `value` gives for its column; rows
+    /// staged for deletion keep theirs.
+    fn set_cells(&mut self, cells: &[(usize, usize)], value: impl Fn(&db::Column) -> Value) {
+        for &(row, column) in cells {
+            if self
+                .rows
+                .get(row)
+                .is_some_and(|row| row.state != RowState::Deleted)
+            {
+                let value = value(&self.columns[column]);
+                self.stage(row, column, value);
+            }
+        }
+    }
+
+    /// Closes the cell being edited and stages what was typed in it.
+    fn finish_edit(&mut self, cx: &App) {
+        if let Some(editing) = self.editing.take() {
+            let text = editing.input.read(cx).value();
+            if text != editing.initial {
+                self.stage(editing.row, editing.column, Some(text.to_string()));
+            }
         }
     }
 
@@ -412,6 +457,10 @@ impl TableDelegate for EditGrid {
             })
             .unwrap_or_default();
         let delete = self.rows[row_ix].state != RowState::Deleted;
+        let now = chrono::Utc::now();
+        let times = cells
+            .iter()
+            .all(|&(_, column)| now_as(&self.columns[column].type_name, now).is_some());
         let change = |grid: WeakEntity<TableState<Self>>, apply: Box<dyn Fn(&mut Self)>| {
             move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
                 let _ = grid.update(cx, |grid, cx| {
@@ -428,19 +477,19 @@ impl TableDelegate for EditGrid {
         };
         menu.separator()
             .when(!cells.is_empty() && delete, |menu| {
-                menu.item(PopupMenuItem::new(t("Set NULL")).on_click(change(
+                let time_cells = times.then(|| cells.clone());
+                menu.when_some(time_cells, |menu, cells| {
+                    menu.item(PopupMenuItem::new(t("Set to now")).on_click(change(
+                        grid.clone(),
+                        Box::new(move |this| {
+                            let now = chrono::Utc::now();
+                            this.set_cells(&cells, |column| now_as(&column.type_name, now));
+                        }),
+                    )))
+                })
+                .item(PopupMenuItem::new(t("Set NULL")).on_click(change(
                     grid.clone(),
-                    Box::new(move |this| {
-                        for &(row, column) in &cells {
-                            if this
-                                .rows
-                                .get(row)
-                                .is_some_and(|row| row.state != RowState::Deleted)
-                            {
-                                this.stage(row, column, None);
-                            }
-                        }
-                    }),
+                    Box::new(move |this| this.set_cells(&cells, |_| None)),
                 )))
             })
             .item(PopupMenuItem::new(label).on_click(change(
@@ -501,19 +550,29 @@ impl TableDelegate for EditGrid {
                         }
                         block
                     });
-                return div()
+                let cell = div()
                     .size_full()
                     .flex()
                     .items_center()
                     .px_1()
+                    // The grid's menu acts on the cell, so what was typed is
+                    // staged before the menu opens.
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|table, _: &MouseDownEvent, window, cx| {
+                            table.delegate_mut().finish_edit(cx);
+                            table.focus_handle(cx).focus(window, cx);
+                            cx.notify();
+                        }),
+                    )
                     // Drops what was typed; the cell stays picked for the keyboard.
                     .on_action(cx.listener(|table, _: &Escape, window, cx| {
                         table.delegate_mut().editing = None;
                         table.focus_handle(cx).focus(window, cx);
                         cx.notify();
                     }))
-                    .child(input)
-                    .into_any_element();
+                    .child(input);
+                return selection::grid_menu(cell, row_ix, cx).into_any_element();
             }
         }
         let cell = result_grid::cell(row.value(column)).w_full();
@@ -803,7 +862,13 @@ impl TableView {
         .detach();
     }
 
-    fn show(&mut self, page: ResultSet, load: Load, window: &mut Window, cx: &mut Context<Self>) {
+    fn show(
+        &mut self,
+        mut page: ResultSet,
+        load: Load,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let more = page.rows.len() == db::PAGE_SIZE;
         let rows = page.rows.into_iter().map(Row::saved);
         self.loaded_at = Some(chrono::Local::now().format("%H:%M:%S").to_string().into());
@@ -815,6 +880,12 @@ impl TableView {
                 cx.notify();
             });
             return;
+        }
+        // PostgreSQL's rows come without types; the table's definition has them.
+        for column in &mut page.columns {
+            if let Some(info) = self.info.columns.iter().find(|c| c.name == column.name) {
+                column.type_name = info.type_name.clone();
+            }
         }
         // Views and tables without a primary key cannot be edited: there is
         // no way to say which row a change belongs to.
@@ -873,7 +944,12 @@ impl TableView {
             }
         };
         self.commit(cx);
-        let input = cx.new(|cx| InputState::new(window, cx).default_value(current));
+        // Without its own menu: a right-click opens the grid's, as on any cell.
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(current)
+                .context_menu(false)
+        });
         self._edit = Some(cx.subscribe_in(
             &input,
             window,
@@ -912,12 +988,8 @@ impl TableView {
             return;
         };
         grid.update(cx, |grid, cx| {
-            if let Some(editing) = grid.delegate_mut().editing.take() {
-                let text = editing.input.read(cx).value();
-                if text != editing.initial {
-                    grid.delegate_mut()
-                        .stage(editing.row, editing.column, Some(text.to_string()));
-                }
+            if grid.delegate().editing.is_some() {
+                grid.delegate_mut().finish_edit(cx);
                 cx.notify();
             }
         });
@@ -1560,7 +1632,7 @@ impl Render for TableView {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: that would pull in GPUI's own `test` attribute.
-    use super::{imported_rows, save_failure, statements, Row, RowState};
+    use super::{imported_rows, now_as, save_failure, statements, Row, RowState};
     use crate::db::{Outcome, StatementResult, TableRef};
     use std::collections::HashMap;
     use std::time::Duration;
@@ -1612,6 +1684,26 @@ mod tests {
                 r#"INSERT INTO "users" DEFAULT VALUES"#,
             ]
         );
+    }
+
+    #[test]
+    fn now_is_written_the_way_the_column_type_takes_it() {
+        let now = "2026-01-02T03:04:05.678Z".parse().expect("a time");
+        for (type_name, expected) in [
+            ("timestamp with time zone", Some("2026-01-02 03:04:05+00")),
+            ("timestamp without time zone", Some("2026-01-02 03:04:05")),
+            ("time with time zone", Some("03:04:05+00")),
+            ("time without time zone", Some("03:04:05")),
+            ("DATETIME", Some("2026-01-02 03:04:05")),
+            ("TIMESTAMP(6)", Some("2026-01-02 03:04:05")),
+            ("date", Some("2026-01-02")),
+            ("daterange", None),
+            ("interval", None),
+            ("text", None),
+            ("", None),
+        ] {
+            assert_eq!(now_as(type_name, now).as_deref(), expected, "{type_name}");
+        }
     }
 
     #[test]
