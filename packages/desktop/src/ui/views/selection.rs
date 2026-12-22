@@ -40,6 +40,8 @@ pub trait Selectable: TableDelegate + Sized {
     fn selection_mut(&mut self) -> &mut Selection;
     /// The value of a data cell; `col` is a table column, so at least 1.
     fn value(&self, row: usize, col: usize) -> Value;
+    /// A plain click picked this one cell; drags and modified clicks do not count.
+    fn clicked(&mut self, _row: usize, _col: usize, _: &mut Window, _: &mut App) {}
 }
 
 #[derive(Debug, Default)]
@@ -120,6 +122,11 @@ impl Selection {
                 self.press(cell, false, false);
             }
         }
+    }
+
+    /// Whether `cell` alone is picked, as opposed to being part of a block.
+    pub fn is_only(&self, cell: (usize, usize)) -> bool {
+        self.anchor == Some(cell) && self.focus == Some(cell)
     }
 
     pub fn picked(&self) -> Option<Picked<'_>> {
@@ -215,6 +222,16 @@ pub fn cell_area<D: Selectable>(
                     toggle,
                 );
                 table.set_selected_cell(row, col, cx);
+            }),
+        )
+        // On release, not on press, so a drag can still pick a block.
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(move |table, event: &MouseUpEvent, window, cx| {
+                let modified = event.modifiers.shift || event.modifiers.secondary(cx);
+                if !modified && table.delegate().selection().is_only((row, col)) {
+                    table.delegate_mut().clicked(row, col, window, cx);
+                }
             }),
         )
         .on_mouse_move(cx.listener(move |table, event: &MouseMoveEvent, _, cx| {
@@ -404,7 +421,9 @@ mod tests {
     fn a_pick_spans_drags_and_toggles() {
         let mut selection = Selection::default();
         selection.press((2, 3), false, false);
+        assert!(selection.is_only((2, 3)), "a press alone");
         selection.drag((4, 1));
+        assert!(!selection.is_only((2, 3)) && !selection.is_only((4, 1)));
         assert_eq!(
             selection.picked(),
             Some(Picked::Block {

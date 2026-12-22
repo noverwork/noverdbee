@@ -7,13 +7,11 @@ use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{
-    Editor, EditorState, Input, InputEvent, InputState, RopeExt as _,
+    Editor, EditorState, Escape, Input, InputEvent, InputState, RopeExt as _,
 };
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::notification::Notification;
-use gpui_kit::component::table::{
-    Column, ColumnSort, DataTable, TableDelegate, TableEvent, TableState,
-};
+use gpui_kit::component::table::{Column, ColumnSort, DataTable, TableDelegate, TableState};
 use gpui_kit::component::{h_flex, v_flex, Disableable as _, Sizable as _, Size, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -173,6 +171,9 @@ struct Editing {
     row: usize,
     column: usize,
     input: Entity<InputState>,
+    /// What the input showed at first; a cell left like that is not staged, so
+    /// a NULL that was only clicked stays NULL.
+    initial: SharedString,
 }
 
 pub struct EditGrid {
@@ -267,6 +268,17 @@ impl Selectable for EditGrid {
 
     fn value(&self, row: usize, col: usize) -> Value {
         self.rows[row].value(col - 1).clone()
+    }
+
+    fn clicked(&mut self, row: usize, col: usize, window: &mut Window, cx: &mut App) {
+        if col == 0 {
+            return;
+        }
+        let view = self.view.clone();
+        // See `perform_sort`.
+        window.defer(cx, move |window, cx| {
+            let _ = view.update(cx, |view, cx| view.edit(row, col - 1, window, cx));
+        });
     }
 }
 
@@ -472,12 +484,35 @@ impl TableDelegate for EditGrid {
         let column = col_ix - 1;
         if let Some(editing) = &self.editing {
             if editing.row == row_ix && editing.column == column {
+                let view = self.view.clone();
+                let input = Input::new(&editing.input)
+                    .small()
+                    .appearance(false)
+                    // Several cells go into the grid, not into this one cell.
+                    .on_paste(move |item, window, cx| {
+                        let block = item
+                            .text()
+                            .is_some_and(|text| text.trim_end().contains(['\t', '\n']));
+                        if block {
+                            let view = view.clone();
+                            window.defer(cx, move |_, cx| {
+                                let _ = view.update(cx, |view, cx| view.paste(cx));
+                            });
+                        }
+                        block
+                    });
                 return div()
                     .size_full()
                     .flex()
                     .items_center()
                     .px_1()
-                    .child(Input::new(&editing.input).small().appearance(false))
+                    // Drops what was typed; the cell stays picked for the keyboard.
+                    .on_action(cx.listener(|table, _: &Escape, window, cx| {
+                        table.delegate_mut().editing = None;
+                        table.focus_handle(cx).focus(window, cx);
+                        cx.notify();
+                    }))
+                    .child(input)
                     .into_any_element();
             }
         }
@@ -819,17 +854,6 @@ impl TableView {
         self._subscriptions.truncate(1);
         self._subscriptions
             .push(cx.observe(&grid, |_, _, cx| cx.notify()));
-        self._subscriptions.push(cx.subscribe_in(
-            &grid,
-            window,
-            |this, _, event: &TableEvent, window, cx| {
-                if let TableEvent::DoubleClickedCell(row, column) = event {
-                    if *column > 0 {
-                        this.edit(*row, *column - 1, window, cx);
-                    }
-                }
-            },
-        ));
         selection::track(&grid, cx);
         self.grid = Some(grid);
     }
@@ -850,14 +874,34 @@ impl TableView {
         };
         self.commit(cx);
         let input = cx.new(|cx| InputState::new(window, cx).default_value(current));
-        self._edit = Some(cx.subscribe(&input, |this, _, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
-                this.commit(cx);
-            }
-        }));
-        input.update(cx, |input, cx| input.focus(window, cx));
+        self._edit = Some(cx.subscribe_in(
+            &input,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter { .. } => {
+                    this.commit(cx);
+                    // The input is gone; the arrow keys go on from its cell.
+                    if let Some(grid) = &this.grid {
+                        grid.focus_handle(cx).focus(window, cx);
+                    }
+                }
+                InputEvent::Blur => this.commit(cx),
+                _ => {}
+            },
+        ));
+        // All selected: typing replaces the value and Cmd+C copies it.
+        input.update(cx, |input, cx| {
+            input.focus(window, cx);
+            input.select_all(window, cx);
+        });
+        let initial = input.read(cx).value();
         grid.update(cx, |grid, cx| {
-            grid.delegate_mut().editing = Some(Editing { row, column, input });
+            grid.delegate_mut().editing = Some(Editing {
+                row,
+                column,
+                input,
+                initial,
+            });
             cx.notify();
         });
     }
@@ -869,9 +913,11 @@ impl TableView {
         };
         grid.update(cx, |grid, cx| {
             if let Some(editing) = grid.delegate_mut().editing.take() {
-                let text = editing.input.read(cx).value().to_string();
-                grid.delegate_mut()
-                    .stage(editing.row, editing.column, Some(text));
+                let text = editing.input.read(cx).value();
+                if text != editing.initial {
+                    grid.delegate_mut()
+                        .stage(editing.row, editing.column, Some(text.to_string()));
+                }
                 cx.notify();
             }
         });
