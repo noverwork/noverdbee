@@ -25,7 +25,7 @@ An open-source PostgreSQL and SQLite client with a built-in MCP server, so you a
 - **Table structure** — columns, indexes, foreign keys, and the definition
 - **Local-first** — no account, no cloud sync, no telemetry
 
-Work in progress. It connects to SQLite files and PostgreSQL servers, browses tables, runs SQL, and edits rows with staged changes. The design is in `PRODUCT.md`, `DESIGN.md`, and `.impeccable/surfaces/`. Saved connections, including passwords in plain text, stay in a local SQLite database.
+Work in progress. It connects to SQLite files and PostgreSQL servers, browses tables, runs SQL, and edits rows with staged changes. Redis and Qdrant servers connect too: browse keys and points, and run commands or requests in the editor. They are read-only in the grid; the MCP tools work on them too. The design is in `PRODUCT.md`, `DESIGN.md`, and `.impeccable/surfaces/`. Saved connections, including passwords in plain text, stay in a local SQLite database.
 
 ## Download
 
@@ -58,6 +58,15 @@ The PostgreSQL test needs a server and is skipped without one:
 ```sh
 docker run --rm -d -p 5432:5432 -e POSTGRES_PASSWORD=postgres postgres:17
 NOVERDBEE_TEST_PG_URL=postgres://postgres:postgres@localhost:5432/postgres cargo test -p desktop postgres
+```
+
+The Redis and Qdrant tests are skipped the same way. The Redis ones empty databases 6 and 7, and write to 3 and 5:
+
+```sh
+docker run --rm -d -p 6379:6379 redis:7.4 redis-server --requirepass secret
+docker run --rm -d -p 6333:6333 -e QDRANT__SERVICE__API_KEY=secret qdrant/qdrant
+NOVERDBEE_TEST_REDIS_URL=redis://:secret@localhost:6379 \
+NOVERDBEE_TEST_QDRANT_URL=http://:secret@localhost:6333 cargo test -p desktop -- redis qdrant
 ```
 
 ## License

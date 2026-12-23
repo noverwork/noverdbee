@@ -4,7 +4,7 @@ use tempfile::TempDir;
 use super::sql::{self, Direction};
 use super::{
     ObjectKind, Outcome, ResultSet, Session, SessionManager, TableRef, DRIVER_POSTGRES,
-    DRIVER_SQLITE,
+    DRIVER_QDRANT, DRIVER_REDIS, DRIVER_SQLITE,
 };
 
 fn record(directory: &TempDir, read_only: bool) -> DbConnectionRecord {
@@ -817,4 +817,362 @@ async fn postgres_connects_through_a_kubernetes_forward() {
         let refused = Session::open(&missing).await.expect_err("no such service");
         assert!(refused.starts_with("cannot find svc/"), "{refused}");
     }
+}
+
+/// A connection record for the server at `url`, such as
+/// `redis://:password@localhost:6379`.
+pub(crate) fn url_record(driver: &str, url: &str) -> DbConnectionRecord {
+    let url = reqwest::Url::parse(url).expect("a URL");
+    DbConnectionRecord {
+        id: driver.to_string(),
+        name: "test".to_string(),
+        driver: driver.to_string(),
+        host: url.host_str().expect("a host").to_string(),
+        port: i32::from(url.port().expect("a port")),
+        password: url.password().unwrap_or_default().to_string(),
+        ..DbConnectionRecord::default()
+    }
+}
+
+/// The one result of `text`, which must have run without error.
+async fn answer(session: &Session, text: &str) -> ResultSet {
+    let mut results = session.run(text.to_string()).await;
+    assert_eq!(results.len(), 1, "{results:?}");
+    match results.remove(0).outcome {
+        Outcome::Rows(rows) => rows,
+        other => panic!("expected rows from {text}, got {other:?}"),
+    }
+}
+
+/// The message of the one error `text` runs into.
+async fn failure(session: &Session, text: &str) -> String {
+    match session.run(text.to_string()).await.pop().map(|r| r.outcome) {
+        Some(Outcome::Error { message, .. }) => message,
+        other => panic!("expected an error from {text}, got {other:?}"),
+    }
+}
+
+/// Needs a server: set `NOVERDBEE_TEST_REDIS_URL`, for example
+/// `redis://:password@localhost:6379`. Uses database 7. Skipped otherwise.
+#[tokio::test]
+async fn redis_browses_keys_and_runs_commands() {
+    let Ok(url) = std::env::var("NOVERDBEE_TEST_REDIS_URL") else {
+        eprintln!("skipped: NOVERDBEE_TEST_REDIS_URL is not set");
+        return;
+    };
+    let record = DbConnectionRecord {
+        database: "7".to_string(),
+        ..url_record(DRIVER_REDIS, &url)
+    };
+    let session = Session::open(&record).await.expect("connect");
+    assert!(session
+        .version()
+        .await
+        .expect("version")
+        .starts_with("Redis "));
+    // MCP reads, even on a session that may write, and never writes.
+    let select = |text: &str, limit| session.select_json(text.to_string(), limit);
+    assert!(select("SET a 1", 10).await.is_err());
+    assert!(select("GET a\nFLUSHDB", 10).await.is_err());
+    assert!(select("# nothing", 10).await.is_err());
+    assert!(session.execute_one("SET a 1".to_string()).await.is_err());
+
+    let results = session
+        .run(
+            "# a note
+             FLUSHDB
+             SET str \"a \\\"b\\\" 值\"
+             SET bin \"\\xff\\x00\"
+             SET ttl 5 EX 100
+             HSET hash name ann age 30
+             RPUSH list x y z
+             SADD set m
+             ZADD zset 1.5 low 2 high"
+                .to_string(),
+        )
+        .await;
+    assert_eq!(results.len(), 8, "{results:?}");
+    assert!(
+        results
+            .iter()
+            .all(|r| matches!(r.outcome, Outcome::Rows(_))),
+        "{results:?}"
+    );
+
+    let tables = session.tables().await.expect("tables");
+    let db7 = tables.iter().find(|t| t.table.name == "db7").expect("db7");
+    assert_eq!(db7.columns.len(), 5);
+    let table = db7.table.clone();
+
+    let page = session.page(&table, "", None, 200, 0).await.expect("page");
+    let names: Vec<&str> = page.columns.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["key", "type", "ttl", "size", "value"]);
+    let mut rows = page.rows;
+    rows.sort();
+    let find = |key: &str| {
+        rows.iter()
+            .find(|row| row[0].as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("no key {key}"))
+            .clone()
+    };
+    let cell = |value: &str| Some(value.to_string());
+    assert_eq!(rows.len(), 7);
+    assert_eq!(find("str")[1..2], [cell("string")]);
+    assert_eq!(find("str")[4], cell("a \"b\" 值"));
+    assert_eq!(find("str")[2], None, "no TTL");
+    assert_eq!(
+        find("ttl")[2]
+            .as_deref()
+            .map(|ttl| ttl.parse::<i64>().unwrap() > 90),
+        Some(true)
+    );
+    assert_eq!(
+        find("bin")[4],
+        cell("\"\\xff\\x00\""),
+        "binary values show as redis-cli prints them"
+    );
+    assert_eq!(find("hash")[3], cell("2"));
+    assert_eq!(find("hash")[4], cell(r#"{"name":"ann","age":"30"}"#));
+    assert_eq!(find("list")[4], cell(r#"["x","y","z"]"#));
+    assert_eq!(find("zset")[4], cell(r#"{"low":"1.5","high":"2"}"#));
+
+    // A pattern narrows the keys; pages continue where the last one ended.
+    let matched = session
+        .page(&table, "h*", None, 200, 0)
+        .await
+        .expect("match");
+    assert_eq!(matched.rows.len(), 1);
+    let mut seen = Vec::new();
+    for offset in [0, 3, 6, 9] {
+        let page = session
+            .page(&table, "", None, 3, offset)
+            .await
+            .expect("page");
+        seen.extend(page.rows.into_iter().map(|row| row[0].clone()));
+    }
+    seen.sort();
+    seen.dedup();
+    assert_eq!(seen.len(), 7, "{seen:?}");
+
+    // What the editor does to its own connection does not move the tabs.
+    answer(&session, "SELECT 3").await;
+    answer(&session, "SET elsewhere 1").await;
+    assert_eq!(
+        session
+            .page(&table, "", None, 200, 0)
+            .await
+            .expect("page")
+            .rows
+            .len(),
+        7
+    );
+    answer(&session, "DEL elsewhere").await;
+    answer(&session, "SELECT 7").await;
+
+    assert_eq!(
+        select("SELECT 7\nHGETALL hash", 1).await.expect("select"),
+        (vec![r#"{"field":"name","value":"ann"}"#.to_string()], true)
+    );
+    assert_eq!(
+        select("GET nothing", 10).await.expect("select"),
+        (vec![r#"{"result":null}"#.to_string()], false)
+    );
+    let hash = answer(&session, "HGETALL hash").await;
+    assert_eq!(
+        hash.rows,
+        [
+            vec![cell("name"), cell("ann")],
+            vec![cell("age"), cell("30")]
+        ]
+    );
+    assert_eq!(answer(&session, "GET nothing").await.rows, [vec![None]]);
+    // A failure points at its line and stops what follows.
+    let results = session
+        .run("GET str\nLPUSH str x\nGET str".to_string())
+        .await;
+    assert_eq!(results.len(), 2);
+    let Outcome::Error { message, position } = &results[1].outcome else {
+        panic!("{results:?}");
+    };
+    assert!(message.contains("WRONGTYPE"), "{message}");
+    assert_eq!(*position, Some(8));
+    assert!(failure(&session, "SUBSCRIBE news")
+        .await
+        .contains("cannot run"));
+    assert!(failure(&session, "GET 'open").await.contains("quote"));
+
+    // A read-only connection runs reads only.
+    let read_only = Session::open(&DbConnectionRecord {
+        read_only: true,
+        ..record.clone()
+    })
+    .await
+    .expect("connect");
+    assert_eq!(answer(&read_only, "get str").await.rows.len(), 1);
+    assert!(failure(&read_only, "SET str x").await.contains("read-only"));
+    assert!(
+        failure(&read_only, "EVAL 'return redis.call(\"flushall\")' 0")
+            .await
+            .contains("read-only")
+    );
+    assert_eq!(
+        answer(&session, "GET str").await.rows,
+        [vec![cell("a \"b\" 值")]]
+    );
+
+    answer(&session, "FLUSHDB").await;
+    let wrong = DbConnectionRecord {
+        password: "wrong".to_string(),
+        ..record
+    };
+    assert!(Session::open(&wrong).await.is_err());
+}
+
+/// Needs a server: set `NOVERDBEE_TEST_QDRANT_URL`, for example
+/// `http://:api-key@localhost:6333`. Skipped otherwise.
+#[tokio::test]
+async fn qdrant_browses_points_and_runs_requests() {
+    let Ok(url) = std::env::var("NOVERDBEE_TEST_QDRANT_URL") else {
+        eprintln!("skipped: NOVERDBEE_TEST_QDRANT_URL is not set");
+        return;
+    };
+    let record = url_record(DRIVER_QDRANT, &url);
+    let session = Session::open(&record).await.expect("connect");
+    assert!(session
+        .version()
+        .await
+        .expect("version")
+        .starts_with("Qdrant "));
+    // MCP reads, even on a session that may write, and never writes.
+    let select = |text: String| session.select_json(text, 1);
+    assert!(select("GET /\nGET /".to_string()).await.is_err());
+    assert!(select("DELETE /collections/x".to_string()).await.is_err());
+    assert!(session.execute_one("GET /".to_string()).await.is_err());
+
+    let name = format!("noverdbee test {}", std::process::id());
+    let path = format!("/collections/{}", name.replace(' ', "%20"));
+    let results = session
+        .run(format!(
+            "DELETE {path}
+             PUT {path}
+             {{ \"vectors\": {{ \"size\": 2, \"distance\": \"Dot\" }} }}
+             PUT {path}/points?wait=true
+             {{ \"points\": [
+                 {{ \"id\": 1, \"vector\": [1, 0], \"payload\": {{ \"city\": \"Oslo\" }} }},
+                 {{ \"id\": 2, \"vector\": [0, 1], \"payload\": {{ \"city\": \"Rome\" }} }},
+                 {{ \"id\": \"6ba7b810-9dad-11d1-80b4-00c04fd430c8\", \"vector\": [1, 1], \"payload\": {{ \"city\": \"Oslo\" }} }}
+             ] }}"
+        ))
+        .await;
+    assert_eq!(results.len(), 3, "{results:?}");
+    assert!(
+        results
+            .iter()
+            .all(|r| matches!(r.outcome, Outcome::Rows(_))),
+        "{results:?}"
+    );
+
+    let tables = session.tables().await.expect("tables");
+    let found = tables
+        .iter()
+        .find(|t| t.table.name == name)
+        .expect("collection");
+    let table = found.table.clone();
+
+    let page = session.page(&table, "", None, 200, 0).await.expect("page");
+    let cell = |value: &str| Some(value.to_string());
+    assert_eq!(page.rows.len(), 3);
+    assert_eq!(page.rows[0], [cell("1"), cell(r#"{"city":"Oslo"}"#)]);
+    assert!(page
+        .rows
+        .iter()
+        .any(|row| row[0] == cell("6ba7b810-9dad-11d1-80b4-00c04fd430c8")));
+
+    // Pages continue after the points before them, however the page is cut.
+    let mut ids = Vec::new();
+    for offset in [0, 2, 4] {
+        let page = session
+            .page(&table, "", None, 2, offset)
+            .await
+            .expect("page");
+        ids.extend(page.rows.into_iter().map(|row| row[0].clone()));
+    }
+    assert_eq!(ids.len(), 3, "{ids:?}");
+    let oslo = r#"{"must":[{"key":"city","match":{"value":"Oslo"}}]}"#;
+    assert_eq!(
+        session
+            .page(&table, oslo, None, 200, 0)
+            .await
+            .expect("filter")
+            .rows
+            .len(),
+        2
+    );
+    assert!(session
+        .page(&table, "{", None, 200, 0)
+        .await
+        .unwrap_err()
+        .contains("JSON"));
+
+    let scrolled = answer(
+        &session,
+        &format!("POST {path}/points/scroll\n{{ \"limit\": 1, \"with_vector\": true }}"),
+    )
+    .await;
+    let names: Vec<&str> = scrolled.columns.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["id", "payload", "vector"]);
+    let (rows, truncated) = select(format!("POST {path}/points/scroll\n{{ \"limit\": 2 }}"))
+        .await
+        .expect("select");
+    assert!(truncated);
+    assert_eq!(
+        rows,
+        [r#"{"points":[{"id":1,"payload":{"city":"Oslo"}}],"next_page_offset":2}"#]
+    );
+    let structure = session.structure_queries(&table);
+    assert_eq!(answer(&session, &structure[0].1).await.rows.len(), 1);
+    assert!(failure(&session, "GET /collections/nope")
+        .await
+        .contains("doesn't exist"));
+    assert!(failure(&session, "{").await.contains("start with"));
+
+    // A read-only connection sends reads only, even through a POST.
+    let read_only = Session::open(&DbConnectionRecord {
+        read_only: true,
+        ..record.clone()
+    })
+    .await
+    .expect("connect");
+    assert_eq!(
+        answer(&read_only, &format!("POST {path}/points/count\n{{}}"))
+            .await
+            .rows,
+        [vec![cell("3")]]
+    );
+    for text in [
+        format!("DELETE {path}"),
+        format!("POST {path}/points/delete\n{{ \"points\": [1] }}"),
+        format!("POST {path}/points/scroll/../delete\n{{ \"points\": [1] }}"),
+    ] {
+        assert!(
+            failure(&read_only, &text).await.contains("read-only"),
+            "{text}"
+        );
+    }
+    assert_eq!(
+        session
+            .page(&table, "", None, 200, 0)
+            .await
+            .expect("page")
+            .rows
+            .len(),
+        3
+    );
+
+    answer(&session, &format!("DELETE {path}")).await;
+    let wrong = DbConnectionRecord {
+        password: "wrong".to_string(),
+        ..record
+    };
+    assert!(Session::open(&wrong).await.is_err());
 }

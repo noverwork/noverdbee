@@ -2,6 +2,7 @@
 //! are staged in the grid and written only when the user saves them.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -232,6 +233,8 @@ pub struct EditGrid {
     editing: Option<Editing>,
     selection: Selection,
     view: WeakEntity<TableView>,
+    /// Redis and Qdrant keep their own order.
+    sortable: bool,
 }
 
 impl EditGrid {
@@ -390,8 +393,12 @@ impl TableDelegate for EditGrid {
         let grid_column = Column::new(format!("column-{col_ix}"), column.name.clone())
             .width(px((longest as f32 * 8.5 + 24.).clamp(64., 320.)))
             .p_0()
-            .movable(false)
-            .sortable();
+            .movable(false);
+        let grid_column = if self.sortable {
+            grid_column.sortable()
+        } else {
+            grid_column
+        };
         let grid_column = match self.order {
             Some((ordered, Direction::Ascending)) if ordered == index => grid_column.ascending(),
             Some((ordered, Direction::Descending)) if ordered == index => grid_column.descending(),
@@ -662,6 +669,8 @@ enum Section {
 pub struct TableView {
     store: Entity<Store>,
     connection: String,
+    /// The connection's driver; Redis and Qdrant tables are read-only here.
+    driver: String,
     info: TableInfo,
     mode: Mode,
     filter: Entity<EditorState>,
@@ -707,21 +716,36 @@ impl TableView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let store = store(cx);
+        let driver = store
+            .read(cx)
+            .connection(&connection)
+            .map(|record| record.driver.clone())
+            .unwrap_or_default();
+        let (language, placeholder) = match driver.as_str() {
+            db::DRIVER_REDIS => ("plaintext", t("key pattern, e.g. user:*")),
+            db::DRIVER_QDRANT => (
+                "json",
+                t(r#"filter, e.g. {"must": [{"key": "city", "match": {"value": "Oslo"}}]}"#),
+            ),
+            _ => ("sql", t("condition, e.g. id > 100")),
+        };
         let filter = cx.new(|cx| {
             EditorState::new(window, cx)
-                .language("sql")
+                .language(language)
                 .line_number(false)
                 .folding(false)
                 .submit_on_enter(true)
-                .placeholder(t("condition, e.g. id > 100"))
+                .placeholder(placeholder)
         });
-        // The condition is about this table alone, so only its columns are offered.
-        let completion = Rc::new(SqlCompletion::default());
-        *completion.tables.borrow_mut() = vec![info.clone()];
-        filter.update(cx, |filter, _| {
-            filter.lsp_mut().completion_provider = Some(completion);
-        });
-        let store = store(cx);
+        if db::is_sql(&driver) {
+            // The condition is about this table alone, so only its columns are offered.
+            let completion = Rc::new(SqlCompletion::default());
+            *completion.tables.borrow_mut() = vec![info.clone()];
+            filter.update(cx, |filter, _| {
+                filter.lsp_mut().completion_provider = Some(completion);
+            });
+        }
         let _subscriptions = vec![
             cx.subscribe_in(
                 &filter,
@@ -745,6 +769,7 @@ impl TableView {
         let mut view = Self {
             store,
             connection,
+            driver,
             info,
             mode: Mode::Data,
             filter,
@@ -794,18 +819,26 @@ impl TableView {
         })
     }
 
-    /// Runs `sql` on this tab's connection.
-    fn run(
+    /// Reads a page of the table on this tab's connection.
+    fn fetch(
         &self,
-        sql: String,
+        order: Option<(String, Direction)>,
+        offset: usize,
         cx: &App,
-    ) -> impl std::future::Future<Output = Result<Vec<StatementResult>, String>> {
+    ) -> impl Future<Output = Result<ResultSet, String>> {
         let record = self.store.read(cx).connection(&self.connection).cloned();
         let app = self.store.read(cx).app();
+        let table = self.info.table.clone();
+        let filter = self.filter.read(cx).value().to_string();
         backend(async move {
             let record = record.ok_or("the connection was deleted")?;
             let session = app.state::<SessionManager>().connect(&record).await?;
-            Ok(session.run(sql).await)
+            let order = order
+                .as_ref()
+                .map(|(name, direction)| (name.as_str(), *direction));
+            session
+                .page(&table, &filter, order, db::PAGE_SIZE, offset)
+                .await
         })
     }
 
@@ -866,16 +899,7 @@ impl TableView {
         let order = self.order.and_then(|(index, direction)| {
             Some((self.info.columns.get(index)?.name.clone(), direction))
         });
-        let query = sql::page_query(
-            &self.info.table,
-            &self.filter.read(cx).value(),
-            order
-                .as_ref()
-                .map(|(name, direction)| (name.as_str(), *direction)),
-            db::PAGE_SIZE,
-            offset,
-        );
-        let ran = self.run(query, cx);
+        let ran = self.fetch(order, offset, cx);
         self.loading = true;
         self.error = None;
         if load == Load::Replace {
@@ -888,13 +912,7 @@ impl TableView {
             let _ = this.update_in(cx, |this, window, cx| {
                 this.loading = false;
                 this.replacing = false;
-                let page =
-                    ran.and_then(|mut results| match results.pop().map(|last| last.outcome) {
-                        Some(Outcome::Rows(page)) => Ok(page),
-                        Some(Outcome::Error { message, .. }) => Err(message),
-                        _ => Err("the table returned no rows".to_string()),
-                    });
-                match page {
+                match ran {
                     Ok(page) => this.show(page, load, window, cx),
                     Err(error) => this.error = Some(error.into()),
                 }
@@ -956,6 +974,7 @@ impl TableView {
             editing: None,
             selection: Selection::default(),
             view: cx.weak_entity(),
+            sortable: db::is_sql(&self.driver),
         };
         let grid = cx.new(|cx| {
             TableState::new(delegate, window, cx)
@@ -1405,7 +1424,11 @@ impl TableView {
                             .pl_2()
                             .text_size(px(11.))
                             .text_color(theme::STENCIL_MUTE)
-                            .child("WHERE"),
+                            .child(match self.driver.as_str() {
+                                db::DRIVER_REDIS => "MATCH",
+                                db::DRIVER_QDRANT => "FILTER",
+                                _ => "WHERE",
+                            }),
                     )
                     .child(
                         div()
@@ -1506,6 +1529,8 @@ impl TableView {
         } else if !editable {
             h_flex().child(if self.read_only(cx) {
                 t("Read-only connection")
+            } else if !db::is_sql(&self.driver) {
+                t("Read-only: change data in the editor")
             } else if self.info.kind == ObjectKind::View {
                 t("Read-only: this is a view")
             } else {

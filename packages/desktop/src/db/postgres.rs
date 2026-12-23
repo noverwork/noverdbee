@@ -11,8 +11,8 @@ use tokio_postgres::{CancelToken, Client, SimpleQueryMessage};
 use super::sql::{quote_literal, split_statements};
 use super::tunnel::{self, Tunnel};
 use super::{
-    Column, ColumnInfo, ObjectKind, Outcome, ResultSet, StatementResult, TableInfo, TableRef,
-    ROW_LIMIT,
+    mark_numeric, with_causes, Column, ColumnInfo, ObjectKind, Outcome, ResultSet, StatementResult,
+    TableInfo, TableRef, ROW_LIMIT,
 };
 
 /// How long the server may take to answer a new connection.
@@ -364,38 +364,12 @@ impl PostgresSession {
     }
 }
 
-/// Simple queries carry no types, so a column counts as numeric when every
-/// value in it reads as a number.
-fn mark_numeric(result: &mut ResultSet) {
-    for (index, column) in result.columns.iter_mut().enumerate() {
-        let mut values = result.rows.iter().filter_map(|row| row[index].as_deref());
-        column.numeric = values.clone().next().is_some()
-            && values.all(|value| value.parse::<f64>().is_ok_and(f64::is_finite));
-    }
-}
-
 /// The server's own message when it sent one; the driver's otherwise.
 fn describe(error: &tokio_postgres::Error) -> String {
     match error.as_db_error() {
         Some(db_error) => db_error.message().to_string(),
         None => with_causes(error),
     }
-}
-
-/// `error` and each error that caused it, joined with `: `. The driver's own
-/// text is only the kind ("error connecting to server"); the reason, such as
-/// a refused connection or a failed TLS handshake, is in its sources.
-fn with_causes(error: &dyn std::error::Error) -> String {
-    let mut text = error.to_string();
-    let mut source = error.source();
-    while let Some(cause) = source {
-        let cause_text = cause.to_string();
-        if !text.contains(&cause_text) {
-            text = format!("{text}: {cause_text}");
-        }
-        source = cause.source();
-    }
-    text
 }
 
 /// Where in `sql` the server says the error is, as a byte offset. The server

@@ -19,7 +19,9 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::db::plan::Plan;
-use crate::db::{Outcome, SessionManager, StatementResult};
+use crate::db::{
+    is_sql, writes, Outcome, SessionManager, StatementResult, DRIVER_QDRANT, DRIVER_REDIS,
+};
 use crate::store::history::HistoryEntry;
 use crate::ui::bridge::backend;
 use crate::ui::i18n::{t, tf};
@@ -125,12 +127,31 @@ fn first_line(sql: &str) -> SharedString {
 
 impl SqlEditor {
     pub fn new(connection: String, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let store = store(cx);
+        let driver = store
+            .read(cx)
+            .connection(&connection)
+            .map(|record| record.driver.clone())
+            .unwrap_or_default();
+        let (language, placeholder) = match driver.as_str() {
+            DRIVER_REDIS => (
+                "plaintext",
+                t("Write Redis commands, one per line. Cmd+Enter runs the selection, or everything."),
+            ),
+            DRIVER_QDRANT => (
+                "json",
+                t("Write requests such as GET /collections, with a JSON body below. Cmd+Enter runs the selection, or everything."),
+            ),
+            _ => (
+                "sql",
+                t("Write SQL. Cmd+Enter runs the selection, or everything."),
+            ),
+        };
         let editor = cx.new(|cx| {
             EditorState::new(window, cx)
-                .language("sql")
-                .placeholder(t("Write SQL. Cmd+Enter runs the selection, or everything."))
+                .language(language)
+                .placeholder(placeholder)
         });
-        let store = store(cx);
         let _subscriptions = vec![
             cx.observe(&store, |_, _, cx| cx.notify()),
             cx.subscribe_in(
@@ -157,9 +178,11 @@ impl SqlEditor {
             ),
         ];
         let completion = Rc::new(SqlCompletion::default());
-        editor.update(cx, |editor, _| {
-            editor.lsp_mut().completion_provider = Some(completion.clone());
-        });
+        if is_sql(&driver) {
+            editor.update(cx, |editor, _| {
+                editor.lsp_mut().completion_provider = Some(completion.clone());
+            });
+        }
         // Completion offers nothing but keywords until the tables load.
         if let Some(record) = store.read(cx).connection(&connection).cloned() {
             let app = store.read(cx).app();
@@ -261,9 +284,26 @@ impl SqlEditor {
         });
     }
 
+    /// The driver of this editor's connection.
+    fn driver(&self, cx: &App) -> String {
+        self.store
+            .read(cx)
+            .connection(&self.connection)
+            .map(|record| record.driver.clone())
+            .unwrap_or_default()
+    }
+
+    /// Whether this editor takes SQL, rather than Redis commands or Qdrant requests.
+    fn is_sql(&self, cx: &App) -> bool {
+        is_sql(&self.driver(cx))
+    }
+
     /// Formats the selection, or the whole editor when nothing is selected.
     /// It is one edit, so Undo brings the old text back.
     fn format(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.is_sql(cx) {
+            return;
+        }
         self.editor.update(cx, |editor, cx| {
             if editor.selected_range().is_empty() {
                 editor.select_all(window, cx);
@@ -295,7 +335,7 @@ impl SqlEditor {
     /// Shows the plan of the selection, or of everything. `analyze` runs the
     /// SQL for real timings, then rolls it back.
     pub fn explain(&mut self, analyze: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.running {
+        if self.running || !self.is_sql(cx) {
             return;
         }
         let Some((sql, _)) = self.target(cx) else {
@@ -343,7 +383,8 @@ impl SqlEditor {
             .read(cx)
             .connection(&self.connection)
             .is_some_and(|record| record.environment == shared::Environment::Production);
-        if !production || !crate::db::sql::writes(&sql) {
+        let driver = self.driver(cx);
+        if !production || !writes(&driver, &sql) {
             self.start(sql, base, window, cx);
             return;
         }
@@ -612,6 +653,7 @@ impl SqlEditor {
     }
 
     fn render_toolbar(&self, cx: &Context<Self>) -> impl IntoElement {
+        let sql = self.is_sql(cx);
         let action = if self.running {
             Button::new("cancel")
                 .outline()
@@ -637,17 +679,19 @@ impl SqlEditor {
             .border_color(theme::RIB)
             .bg(theme::RAIL)
             .child(action)
-            .child(self.render_transaction(cx))
+            .when(sql, |bar| bar.child(self.render_transaction(cx)))
             .child(div().flex_1())
-            .child(
-                Button::new("format")
-                    .ghost()
-                    .small()
-                    .icon(lucide("text-align-start"))
-                    .tooltip(t("Format SQL (Alt+Shift+F)"))
-                    .on_click(cx.listener(|this, _, window, cx| this.format(window, cx))),
-            )
-            .child(self.render_explain(cx))
+            .when(sql, |bar| {
+                bar.child(
+                    Button::new("format")
+                        .ghost()
+                        .small()
+                        .icon(lucide("text-align-start"))
+                        .tooltip(t("Format SQL (Alt+Shift+F)"))
+                        .on_click(cx.listener(|this, _, window, cx| this.format(window, cx))),
+                )
+                .child(self.render_explain(cx))
+            })
             .child(
                 Button::new("save-file")
                     .ghost()

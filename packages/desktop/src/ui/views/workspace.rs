@@ -87,15 +87,24 @@ struct Tab {
     _observer: Subscription,
 }
 
-/// Where a connection points: the file, or `user@host:port/database`.
+/// Where a connection points: the file, `user@host:port/database`, or for
+/// Redis and Qdrant `host:port`, with the Redis database number.
 fn address(record: &shared::DbConnectionRecord) -> String {
-    if record.driver == crate::db::DRIVER_POSTGRES {
-        format!(
+    match record.driver.as_str() {
+        crate::db::DRIVER_POSTGRES => format!(
             "{}@{}:{}/{}",
             record.username, record.host, record.port, record.database
-        )
-    } else {
-        record.path.clone()
+        ),
+        crate::db::DRIVER_REDIS => {
+            let database = if record.database.is_empty() {
+                "0"
+            } else {
+                &record.database
+            };
+            format!("{}:{}/{database}", record.host, record.port)
+        }
+        crate::db::DRIVER_QDRANT => format!("{}:{}", record.host, record.port),
+        _ => record.path.clone(),
     }
 }
 

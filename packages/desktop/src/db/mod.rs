@@ -3,6 +3,8 @@
 
 pub mod plan;
 mod postgres;
+mod qdrant;
+mod redis;
 pub mod sql;
 mod sqlite;
 pub mod tunnel;
@@ -17,6 +19,50 @@ pub use sql::{TableRef, Value};
 
 pub const DRIVER_SQLITE: &str = "sqlite";
 pub const DRIVER_POSTGRES: &str = "postgres";
+pub const DRIVER_REDIS: &str = "redis";
+pub const DRIVER_QDRANT: &str = "qdrant";
+
+/// Whether the driver speaks SQL. Redis and Qdrant take commands and
+/// requests, and their tables are keys and points.
+pub fn is_sql(driver: &str) -> bool {
+    matches!(driver, DRIVER_SQLITE | DRIVER_POSTGRES)
+}
+
+/// Whether `text`, written for `driver`, may change data. It errs toward yes,
+/// since it only decides whether to ask first.
+pub fn writes(driver: &str, text: &str) -> bool {
+    match driver {
+        DRIVER_REDIS => redis::writes(text),
+        DRIVER_QDRANT => qdrant::writes(text),
+        _ => sql::writes(text),
+    }
+}
+
+/// Simple queries carry no types, so a column counts as numeric when every
+/// value in it reads as a number.
+fn mark_numeric(result: &mut ResultSet) {
+    for (index, column) in result.columns.iter_mut().enumerate() {
+        let mut values = result.rows.iter().filter_map(|row| row[index].as_deref());
+        column.numeric = values.clone().next().is_some()
+            && values.all(|value| value.parse::<f64>().is_ok_and(f64::is_finite));
+    }
+}
+
+/// `error` and each error that caused it, joined with `: `. The driver's own
+/// text is only the kind ("error connecting to server"); the reason, such as
+/// a refused connection or a failed TLS handshake, is in its sources.
+fn with_causes(error: &dyn std::error::Error) -> String {
+    let mut text = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        let cause_text = cause.to_string();
+        if !text.contains(&cause_text) {
+            text = format!("{text}: {cause_text}");
+        }
+        source = cause.source();
+    }
+    text
+}
 
 /// Rows a query in the editor may return before the result is cut short.
 // ponytail: results are read into memory in one go; switch to a cursor and
@@ -88,6 +134,8 @@ pub struct TableInfo {
 pub enum Session {
     Sqlite(sqlite::SqliteSession),
     Postgres(Arc<postgres::PostgresSession>),
+    Redis(Arc<redis::RedisSession>),
+    Qdrant(Arc<qdrant::QdrantSession>),
 }
 
 impl Session {
@@ -99,15 +147,24 @@ impl Session {
             DRIVER_POSTGRES => postgres::PostgresSession::open(record)
                 .await
                 .map(|session| Session::Postgres(Arc::new(session))),
+            DRIVER_REDIS => redis::RedisSession::open(record)
+                .await
+                .map(|session| Session::Redis(Arc::new(session))),
+            DRIVER_QDRANT => qdrant::QdrantSession::open(record)
+                .await
+                .map(|session| Session::Qdrant(Arc::new(session))),
             other => Err(format!("unsupported database driver: {other}")),
         }
     }
 
     /// Runs every statement in `sql` in order, stopping at the first error.
+    /// Redis and Qdrant take a command or a request in place of a statement.
     pub async fn run(&self, sql: String) -> Vec<StatementResult> {
         match self {
             Session::Sqlite(session) => session.run(sql).await,
             Session::Postgres(session) => session.run(sql).await,
+            Session::Redis(session) => session.run(sql).await,
+            Session::Qdrant(session) => session.run(sql).await,
         }
     }
 
@@ -116,6 +173,8 @@ impl Session {
         match self {
             Session::Sqlite(session) => session.check(sql).await,
             Session::Postgres(session) => session.check(sql).await,
+            Session::Redis(_) => redis::check(&sql),
+            Session::Qdrant(_) => qdrant::check(&sql),
         }
     }
 
@@ -126,6 +185,8 @@ impl Session {
         match self {
             Session::Sqlite(session) => session.tables().await,
             Session::Postgres(session) => session.tables().await,
+            Session::Redis(session) => session.tables().await,
+            Session::Qdrant(session) => session.tables().await,
         }
     }
 
@@ -134,6 +195,8 @@ impl Session {
         match self {
             Session::Sqlite(_) => sqlite::structure_queries(table),
             Session::Postgres(_) => postgres::structure_queries(table),
+            Session::Redis(_) => redis::structure_queries(),
+            Session::Qdrant(_) => qdrant::structure_queries(table),
         }
     }
 
@@ -142,6 +205,8 @@ impl Session {
         match self {
             Session::Sqlite(session) => session.version().await,
             Session::Postgres(session) => session.version().await,
+            Session::Redis(session) => session.version().await,
+            Session::Qdrant(session) => session.version().await,
         }
     }
 
@@ -155,6 +220,8 @@ impl Session {
         match self {
             Session::Sqlite(session) => session.select_json(sql, limit).await,
             Session::Postgres(session) => session.select_json(&sql, limit).await,
+            Session::Redis(session) => session.select_json(sql, limit).await,
+            Session::Qdrant(session) => session.select_json(&sql, limit).await,
         }
     }
 
@@ -163,6 +230,45 @@ impl Session {
         match self {
             Session::Sqlite(session) => session.execute_one(sql).await,
             Session::Postgres(session) => session.execute_one(&sql).await,
+            Session::Redis(_) | Session::Qdrant(_) => Err(not_sql()),
+        }
+    }
+
+    /// Adds `rows` to a Redis database or a Qdrant collection; SQL sessions
+    /// take [`Session::execute_one`] for this and the two below.
+    pub async fn insert(
+        &self,
+        table: &str,
+        rows: &[&serde_json::Map<String, serde_json::Value>],
+    ) -> Result<u64, String> {
+        match self {
+            Session::Redis(session) => session.insert(table, rows).await,
+            Session::Qdrant(session) => session.insert(table, rows).await,
+            Session::Sqlite(_) | Session::Postgres(_) => Err(needs_sql()),
+        }
+    }
+
+    /// Changes what `filter` matches: a key pattern in Redis, a filter object
+    /// in Qdrant.
+    pub async fn update(
+        &self,
+        table: &str,
+        set: &serde_json::Map<String, serde_json::Value>,
+        filter: &str,
+    ) -> Result<u64, String> {
+        match self {
+            Session::Redis(session) => session.update(table, set, filter).await,
+            Session::Qdrant(session) => session.update(table, set, filter).await,
+            Session::Sqlite(_) | Session::Postgres(_) => Err(needs_sql()),
+        }
+    }
+
+    /// Deletes what `filter` matches.
+    pub async fn delete(&self, table: &str, filter: &str) -> Result<u64, String> {
+        match self {
+            Session::Redis(session) => session.delete(table, filter).await,
+            Session::Qdrant(session) => session.delete(table, filter).await,
+            Session::Sqlite(_) | Session::Postgres(_) => Err(needs_sql()),
         }
     }
 
@@ -171,6 +277,7 @@ impl Session {
         match self {
             Session::Sqlite(session) => session.in_transaction().await,
             Session::Postgres(session) => session.in_transaction().await,
+            Session::Redis(_) | Session::Qdrant(_) => false,
         }
     }
 
@@ -179,6 +286,8 @@ impl Session {
         match self {
             Session::Sqlite(_) => false,
             Session::Postgres(session) => session.is_closed(),
+            Session::Redis(session) => session.is_closed(),
+            Session::Qdrant(session) => session.is_closed(),
         }
     }
 
@@ -187,6 +296,33 @@ impl Session {
         match self {
             Session::Sqlite(session) => session.cancel(),
             Session::Postgres(session) => session.cancel(),
+            Session::Redis(session) => session.cancel(),
+            Session::Qdrant(session) => session.cancel(),
+        }
+    }
+
+    /// One page of a table. `filter` is the user's own condition: a WHERE
+    /// condition in SQL, a key pattern in Redis, a filter object in Qdrant.
+    /// Redis and Qdrant keep their own order, and ignore `order`.
+    pub async fn page(
+        &self,
+        table: &TableRef,
+        filter: &str,
+        order: Option<(&str, sql::Direction)>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<ResultSet, String> {
+        match self {
+            Session::Redis(session) => session.page(table, filter, limit, offset).await,
+            Session::Qdrant(session) => session.page(table, filter, limit, offset).await,
+            Session::Sqlite(_) | Session::Postgres(_) => {
+                let query = sql::page_query(table, filter, order, limit, offset);
+                match self.run(query).await.pop().map(|last| last.outcome) {
+                    Some(Outcome::Rows(page)) => Ok(page),
+                    Some(Outcome::Error { message, .. }) => Err(message),
+                    _ => Err("the table returned no rows".to_string()),
+                }
+            }
         }
     }
 
@@ -202,12 +338,9 @@ impl Session {
         const CHUNK: usize = 5_000;
         let mut all = ResultSet::default();
         loop {
-            let query = sql::page_query(table, filter, order, CHUNK, all.rows.len());
-            let page = match self.run(query).await.pop().map(|last| last.outcome) {
-                Some(Outcome::Rows(page)) => page,
-                Some(Outcome::Error { message, .. }) => return Err(message),
-                _ => return Err("the table returned no rows".to_string()),
-            };
+            let page = self
+                .page(table, filter, order, CHUNK, all.rows.len())
+                .await?;
             let done = page.rows.len() < CHUNK;
             all.columns = page.columns;
             all.rows.extend(page.rows);
@@ -216,6 +349,14 @@ impl Session {
             }
         }
     }
+}
+
+fn needs_sql() -> String {
+    "this connection takes SQL".to_string()
+}
+
+fn not_sql() -> String {
+    "this connection does not speak SQL".to_string()
 }
 
 /// The open sessions, by saved connection id.
@@ -252,4 +393,4 @@ impl SessionManager {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

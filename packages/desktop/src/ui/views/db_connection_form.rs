@@ -13,7 +13,9 @@ use gpui_kit::*;
 use shared::{DbConnectionRecord, Environment, McpAccess};
 
 use crate::db::tunnel::{TUNNEL_KUBERNETES, TUNNEL_SSH};
-use crate::db::{Session, SessionManager, DRIVER_POSTGRES, DRIVER_SQLITE};
+use crate::db::{
+    Session, SessionManager, DRIVER_POSTGRES, DRIVER_QDRANT, DRIVER_REDIS, DRIVER_SQLITE,
+};
 use crate::ui::bridge::backend;
 use crate::ui::i18n::{t, tf};
 use crate::ui::store::{store, Store};
@@ -22,12 +24,30 @@ use crate::ui::views::common::{self, Choice, ChoiceSelect};
 
 const DEFAULT_PORT: i32 = 5432;
 
+/// The port a server of this driver listens on unless told otherwise.
+fn default_port(driver: &str) -> i32 {
+    match driver {
+        DRIVER_REDIS => 6379,
+        DRIVER_QDRANT => 6333,
+        _ => DEFAULT_PORT,
+    }
+}
+
+/// What the user and database fields suggest while they are empty.
+fn hints(driver: &str) -> (&'static str, &'static str) {
+    match driver {
+        DRIVER_REDIS => ("default", "0"),
+        _ => ("postgres", "postgres"),
+    }
+}
+
 #[derive(Debug, Default, PartialEq)]
 struct Errors {
     name: Option<&'static str>,
     path: Option<&'static str>,
     host: Option<&'static str>,
     port: Option<&'static str>,
+    database: Option<&'static str>,
     username: Option<&'static str>,
     ssh_host: Option<&'static str>,
     kubeconfig: Option<&'static str>,
@@ -38,7 +58,9 @@ struct Errors {
 /// typed.
 fn validate(record: &DbConnectionRecord, port: &str) -> Errors {
     let missing = |value: &str, message: &'static str| value.trim().is_empty().then_some(message);
+    let sqlite = record.driver == DRIVER_SQLITE;
     let postgres = record.driver == DRIVER_POSTGRES;
+    let redis = record.driver == DRIVER_REDIS;
     let ssh = record.tunnel == TUNNEL_SSH;
     let kubernetes = record.tunnel == TUNNEL_KUBERNETES;
     let port_error = |port: &str| {
@@ -52,14 +74,19 @@ fn validate(record: &DbConnectionRecord, port: &str) -> Errors {
             .then(|| missing(&record.kube_resource, "Resource is required"))
             .flatten(),
         name: missing(&record.name, "Name is required"),
-        path: (!postgres)
+        path: sqlite
             .then(|| missing(&record.path, "Choose a database file"))
             .flatten(),
         // A Kubernetes tunnel reaches the pod by its resource, not a host.
-        host: (postgres && !kubernetes)
+        host: (!sqlite && !kubernetes)
             .then(|| missing(&record.host, "Host is required"))
             .flatten(),
-        port: postgres.then(|| port_error(port)).flatten(),
+        port: (!sqlite).then(|| port_error(port)).flatten(),
+        // Redis numbers its databases; the field may stay empty for 0.
+        database: (redis
+            && !record.database.trim().is_empty()
+            && record.database.trim().parse::<u32>().is_err())
+        .then_some("Database number must be a number"),
         username: postgres
             .then(|| missing(&record.username, "User is required"))
             .flatten(),
@@ -90,6 +117,8 @@ pub struct DbConnectionForm {
     username: Entity<InputState>,
     password: Entity<InputState>,
     ssl_mode: Entity<ChoiceSelect>,
+    /// Redis and Qdrant: whether to speak TLS.
+    tls: bool,
     tunnel: Entity<ChoiceSelect>,
     ssh_host: Entity<ChoiceSelect>,
     kubeconfig: Entity<ChoiceSelect>,
@@ -161,6 +190,8 @@ impl DbConnectionForm {
             vec![
                 Choice::new(DRIVER_SQLITE, "SQLite"),
                 Choice::new(DRIVER_POSTGRES, "PostgreSQL"),
+                Choice::new(DRIVER_REDIS, "Redis"),
+                Choice::new(DRIVER_QDRANT, "Qdrant"),
             ],
             &existing.driver,
             window,
@@ -205,7 +236,35 @@ impl DbConnectionForm {
             this.test = Test::Idle;
             cx.notify();
         };
-        let _subscriptions = vec![cx.subscribe(&driver, reset), cx.subscribe(&tunnel, reset)];
+        let _subscriptions = vec![
+            cx.subscribe_in(
+                &driver,
+                window,
+                |this, _, event: &SelectEvent<Vec<Choice>>, window, cx| {
+                    this.errors = Errors::default();
+                    this.test = Test::Idle;
+                    // A port nobody typed follows the driver.
+                    if let SelectEvent::Confirm(Some(driver)) = event {
+                        let (user, database) = hints(driver);
+                        this.username
+                            .update(cx, |input, cx| input.set_placeholder(user, window, cx));
+                        this.database
+                            .update(cx, |input, cx| input.set_placeholder(database, window, cx));
+                        let typed = this.port.read(cx).value().to_string();
+                        let untouched = [DRIVER_POSTGRES, DRIVER_REDIS, DRIVER_QDRANT]
+                            .into_iter()
+                            .any(|driver| typed == default_port(driver).to_string());
+                        if untouched {
+                            let port = default_port(driver).to_string();
+                            this.port
+                                .update(cx, |input, cx| input.set_value(port, window, cx));
+                        }
+                    }
+                    cx.notify();
+                },
+            ),
+            cx.subscribe(&tunnel, reset),
+        ];
         let mut input = |value: String, placeholder: &'static str| {
             cx.new(|cx| {
                 InputState::new(window, cx)
@@ -218,6 +277,7 @@ impl DbConnectionForm {
         } else {
             DEFAULT_PORT
         };
+        let (user_hint, database_hint) = hints(&existing.driver);
         Self {
             name: input(existing.name, "orders"),
             group: input(group_name, "analytics"),
@@ -225,8 +285,8 @@ impl DbConnectionForm {
             path: input(existing.path, "/path/to/database.db"),
             host: input(existing.host, "localhost"),
             port: input(port.to_string(), "5432"),
-            database: input(existing.database, "postgres"),
-            username: input(existing.username, "postgres"),
+            database: input(existing.database, database_hint),
+            username: input(existing.username, user_hint),
             kube_context: input(existing.kube_context, "current-context"),
             kube_namespace: input(existing.kube_namespace, "default"),
             kube_resource: input(existing.kube_resource, "svc/postgres"),
@@ -242,6 +302,7 @@ impl DbConnectionForm {
             mcp: existing.mcp,
             driver,
             ssl_mode,
+            tls: existing.ssl_mode == "require",
             store,
             id,
             errors: Errors::default(),
@@ -252,8 +313,8 @@ impl DbConnectionForm {
         }
     }
 
-    fn is_postgres(&self, cx: &App) -> bool {
-        common::selected(&self.driver, cx).as_deref() == Some(DRIVER_POSTGRES)
+    fn driver(&self, cx: &App) -> String {
+        common::selected(&self.driver, cx).unwrap_or_else(|| DRIVER_SQLITE.to_string())
     }
 
     /// The record the fields describe, with what its tunnel signs in with
@@ -270,14 +331,16 @@ impl DbConnectionForm {
             read_only: self.read_only,
             ..DbConnectionRecord::default()
         };
-        if self.is_postgres(cx) {
+        let driver = self.driver(cx);
+        if driver != DRIVER_SQLITE {
             let tunnel = common::selected(&self.tunnel, cx).unwrap_or_default();
             let ssh = tunnel == TUNNEL_SSH;
             let kubernetes = tunnel == TUNNEL_KUBERNETES;
             let when =
                 |on: bool, input: &Entity<InputState>| if on { text(input) } else { String::new() };
+            let postgres = driver == DRIVER_POSTGRES;
             let mut record = DbConnectionRecord {
-                driver: DRIVER_POSTGRES.to_string(),
+                driver: driver.clone(),
                 ssh_host_id: ssh.then(|| common::selected(&self.ssh_host, cx)).flatten(),
                 kubeconfig_id: kubernetes
                     .then(|| common::selected(&self.kubeconfig, cx))
@@ -288,11 +351,17 @@ impl DbConnectionForm {
                 tunnel,
                 host: when(!kubernetes, &self.host),
                 port: text(&self.port).parse().unwrap_or(0),
-                database: text(&self.database),
-                username: text(&self.username),
-                // A password may begin or end with a space.
+                database: when(driver != DRIVER_QDRANT, &self.database),
+                username: when(driver != DRIVER_QDRANT, &self.username),
+                // A password may begin or end with a space. Qdrant's API key goes here.
                 password: self.password.read(cx).value().to_string(),
-                ssl_mode: common::selected(&self.ssl_mode, cx).unwrap_or_default(),
+                ssl_mode: if postgres {
+                    common::selected(&self.ssl_mode, cx).unwrap_or_default()
+                } else if self.tls {
+                    "require".to_string()
+                } else {
+                    "disable".to_string()
+                },
                 ..shared
             };
             let store = self.store.read(cx);
@@ -472,7 +541,8 @@ impl DbConnectionForm {
             })
     }
 
-    fn render_server(&self, cx: &App) -> Div {
+    fn render_server(&self, cx: &Context<Self>) -> Div {
+        let driver = self.driver(cx);
         let kubernetes = common::selected(&self.tunnel, cx).as_deref() == Some(TUNNEL_KUBERNETES);
         let address = if kubernetes {
             // The tunnel's resource names the pod; only the port is needed.
@@ -496,24 +566,57 @@ impl DbConnectionForm {
                     self.errors.port.map(t),
                 )))
         };
-        common::form_section(t("Server"), None)
-            .child(address)
-            .child(common::field_pair(
-                common::field(
-                    t("User"),
-                    Input::new(&self.username),
-                    self.errors.username.map(t),
-                ),
-                common::field(
-                    t("Password"),
-                    Input::new(&self.password).mask_toggle(),
-                    None,
-                ),
-            ))
-            .child(common::field_pair(
-                common::field(t("Database"), Input::new(&self.database), None),
-                common::field(t("SSL mode"), Select::new(&self.ssl_mode), None),
-            ))
+        let tls = common::field(
+            t("TLS"),
+            Switch::new("tls").checked(self.tls).on_change(cx.listener(
+                |this, checked: &bool, _, cx| {
+                    this.tls = *checked;
+                    cx.notify();
+                },
+            )),
+            None,
+        );
+        let section = common::form_section(t("Server"), None).child(address);
+        match driver.as_str() {
+            DRIVER_QDRANT => section.child(common::field_pair(
+                common::field(t("API key"), Input::new(&self.password).mask_toggle(), None),
+                tls,
+            )),
+            DRIVER_REDIS => section
+                .child(common::field_pair(
+                    common::field(t("User"), Input::new(&self.username), None),
+                    common::field(
+                        t("Password"),
+                        Input::new(&self.password).mask_toggle(),
+                        None,
+                    ),
+                ))
+                .child(common::field_pair(
+                    common::field(
+                        t("Database number"),
+                        Input::new(&self.database),
+                        self.errors.database.map(t),
+                    ),
+                    tls,
+                )),
+            _ => section
+                .child(common::field_pair(
+                    common::field(
+                        t("User"),
+                        Input::new(&self.username),
+                        self.errors.username.map(t),
+                    ),
+                    common::field(
+                        t("Password"),
+                        Input::new(&self.password).mask_toggle(),
+                        None,
+                    ),
+                ))
+                .child(common::field_pair(
+                    common::field(t("Database"), Input::new(&self.database), None),
+                    common::field(t("SSL mode"), Select::new(&self.ssl_mode), None),
+                )),
+        }
     }
 }
 
@@ -611,7 +714,8 @@ fn environment_label(environment: Environment) -> SharedString {
 
 impl Render for DbConnectionForm {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let postgres = self.is_postgres(cx);
+        let driver = self.driver(cx);
+        let sqlite = driver == DRIVER_SQLITE;
         let connection = common::form_section(None, None)
             .child(common::field_pair(
                 common::field(t("Database type"), Select::new(&self.driver), None),
@@ -621,7 +725,7 @@ impl Render for DbConnectionForm {
                 common::field(t("Name"), Input::new(&self.name), self.errors.name.map(t)),
                 common::field(t("Group"), self.render_group(cx), None),
             ))
-            .when(!postgres, |section| section.child(self.render_file(cx)))
+            .when(sqlite, |section| section.child(self.render_file(cx)))
             .child(
                 Switch::new("read-only")
                     .checked(self.read_only)
@@ -639,7 +743,7 @@ impl Render for DbConnectionForm {
                 .gap_4()
                 .child(connection)
                 // The tunnel decides which address fields the server asks for.
-                .when(postgres, |form| {
+                .when(!sqlite, |form| {
                     form.child(self.render_tunnel(cx))
                         .child(self.render_server(cx))
                 })
@@ -671,8 +775,37 @@ mod tests {
     // Not `super::*`: that would pull in GPUI's own `test` attribute.
     use super::{validate, Errors};
     use crate::db::tunnel::{TUNNEL_KUBERNETES, TUNNEL_SSH};
-    use crate::db::{DRIVER_POSTGRES, DRIVER_SQLITE};
+    use crate::db::{DRIVER_POSTGRES, DRIVER_QDRANT, DRIVER_REDIS, DRIVER_SQLITE};
     use shared::DbConnectionRecord;
+
+    #[test]
+    fn redis_and_qdrant_need_a_server_but_no_user() {
+        let record = |driver: &str, database: &str| DbConnectionRecord {
+            name: "cache".to_string(),
+            driver: driver.to_string(),
+            host: "localhost".to_string(),
+            database: database.to_string(),
+            ..Default::default()
+        };
+        for database in ["", " 3 "] {
+            assert_eq!(
+                validate(&record(DRIVER_REDIS, database), "6379"),
+                Errors::default()
+            );
+        }
+        assert_eq!(
+            validate(&record(DRIVER_QDRANT, ""), "6333"),
+            Errors::default()
+        );
+        assert_eq!(
+            validate(&record(DRIVER_REDIS, "main"), "0"),
+            Errors {
+                database: Some("Database number must be a number"),
+                port: Some("Port must be a number from 1 to 65535"),
+                ..Errors::default()
+            }
+        );
+    }
 
     #[test]
     fn each_driver_asks_only_for_its_own_fields() {

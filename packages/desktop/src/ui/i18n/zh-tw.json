@@ -276,5 +276,16 @@
  "Key + Password": "金鑰 + 密碼",
  "SSH Key": "SSH 金鑰",
  "Import from file": "從檔案匯入",
- "Import": "匯入"
+ "Import": "匯入",
+ "Write Redis commands, one per line. Cmd+Enter runs the selection, or everything.": "每行輸入一個 Redis 指令。Cmd+Enter 執行選取範圍，沒選取就執行全部。",
+ "Write requests such as GET /collections, with a JSON body below. Cmd+Enter runs the selection, or everything.": "輸入請求，例如 GET /collections，JSON 內容寫在下一行。Cmd+Enter 執行選取範圍，沒選取就執行全部。",
+ "key pattern, e.g. user:*": "Key 樣式，例如 user:*",
+ "filter, e.g. {\"must\": [{\"key\": \"city\", \"match\": {\"value\": \"Oslo\"}}]}": "篩選條件，例如 {\"must\": [{\"key\": \"city\", \"match\": {\"value\": \"Oslo\"}}]}",
+ "Read-only: change data in the editor": "唯讀：請在編輯器中修改資料",
+ "API key": "API 金鑰",
+ "TLS": "TLS",
+ "Database number": "資料庫編號",
+ "Database number must be a number": "資料庫編號必須是數字",
+ "Keyspace": "鍵空間",
+ "Collection": "集合"
 }

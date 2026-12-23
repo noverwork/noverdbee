@@ -162,6 +162,24 @@ mod shots {
             connection_save(warehouse, "Analytics".to_string(), app.state())
                 .await
                 .expect("save connection");
+            for (name, driver, port, database, password) in [
+                ("cache", desktop_lib::db::DRIVER_REDIS, 6379, "0", "secret"),
+                ("vectors", desktop_lib::db::DRIVER_QDRANT, 6333, "", "api-key"),
+            ] {
+                let record = DbConnectionRecord {
+                    name: name.to_string(),
+                    driver: driver.to_string(),
+                    host: "localhost".to_string(),
+                    port,
+                    database: database.to_string(),
+                    password: password.to_string(),
+                    ssl_mode: "disable".to_string(),
+                    ..Default::default()
+                };
+                connection_save(record, "Analytics".to_string(), app.state())
+                    .await
+                    .expect("save connection");
+            }
             shop
         })
     }
@@ -424,9 +442,19 @@ mod shots {
             let saved = store.connections.iter().find(|row| row.name == "warehouse");
             saved.map(|row| row.id.clone())
         });
+        let by_name = |stage: &mut Stage, wanted: &str| {
+            stage.store(|store, _| {
+                let saved = store.connections.iter().find(|row| row.name == wanted);
+                saved.map(|row| row.id.clone())
+            })
+        };
+        let cache = by_name(&mut stage, "cache");
+        let vectors = by_name(&mut stage, "vectors");
         for (name, route) in [
             ("connection-new", Route::ConnectionForm(None)),
             ("connection-postgres", Route::ConnectionForm(warehouse)),
+            ("connection-redis", Route::ConnectionForm(cache)),
+            ("connection-qdrant", Route::ConnectionForm(vectors)),
             ("connection-edit", Route::ConnectionForm(Some(shop))),
             ("ssh-hosts", Route::SshHosts),
             ("ssh-host-new", Route::SshHostForm(None)),

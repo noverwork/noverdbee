@@ -19,7 +19,7 @@ use uuid::Uuid;
 
 use crate::app::AppHandle;
 use crate::db::sql::{quote_ident, quote_literal, TableRef};
-use crate::db::{Session, DRIVER_POSTGRES};
+use crate::db::{is_sql, Session, DRIVER_POSTGRES};
 
 /// noverterm listens on 47321 by default; this one stays well clear of it.
 pub const DEFAULT_PORT: u16 = 47450;
@@ -255,7 +255,9 @@ async fn handle(State(app): State<Arc<AppHandle>>, headers: HeaderMap, body: Byt
                     "serverInfo": { "name": "noverdbee", "version": env!("CARGO_PKG_VERSION") },
                     "instructions": "Query and change the user's databases. Call list_connections first: \
                         it shows each connection and the tools it allows. Use list_tables and describe_table \
-                        before writing SQL. Prefer select; change data only when the user asked for it.",
+                        before writing SQL. Prefer select; change data only when the user asked for it. \
+                        Redis and Qdrant connections take the same tools in their own terms, which each \
+                        tool describes.",
                 }),
             )
         }
@@ -296,8 +298,8 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
 fn tools() -> Value {
     let connection =
         json!({ "type": "string", "description": "Connection name from list_connections." });
-    let table = json!({ "type": "string", "description": "Table name; `schema.table` for PostgreSQL outside public." });
-    let condition = json!({ "type": "string", "description": "SQL condition after WHERE, e.g. `id = 7`. Required; write `1=1` to mean every row." });
+    let table = json!({ "type": "string", "description": "Table name; `schema.table` for PostgreSQL outside public. `db0` for redis, a collection for qdrant." });
+    let condition = json!({ "type": "string", "description": "SQL condition after WHERE, e.g. `id = 7`. Required; write `1=1` to mean every row. For redis: a key, or a glob such as `user:*`; `*` means every key. For qdrant: a filter object as JSON, e.g. `{\"must\": [{\"has_id\": [1]}]}`; `{}` means every point." });
     json!([
         tool(
             "list_connections",
@@ -308,7 +310,7 @@ fn tools() -> Value {
         ),
         tool(
             "list_tables",
-            "Lists the tables and views of a connection.",
+            "Lists the tables and views of a connection: databases on Redis, collections on Qdrant.",
             json!({ "connection": connection }),
             &["connection"],
             json!({ "readOnlyHint": true })
@@ -322,10 +324,14 @@ fn tools() -> Value {
         ),
         tool(
             "select",
-            "Runs one read-only query (SELECT, WITH or VALUES) and returns rows as JSON objects.",
+            "Runs one read-only query (SELECT, WITH or VALUES) and returns rows as JSON objects. \
+             On a redis connection it runs read commands, and on a qdrant connection one read request.",
             json!({
                 "connection": connection,
-                "sql": { "type": "string", "description": "One query." },
+                "sql": {
+                    "type": "string",
+                    "description": "One query. For redis: a command such as `HGETALL user:1`; put `SELECT 3` on a line before it to read db3, and use SCAN, as KEYS is refused. For qdrant: a method and path, with a JSON body on the next line, such as `POST /collections/places/points/scroll\n{\"limit\": 10}`.",
+                },
                 "limit": { "type": "integer", "description": "Most rows to return (default 200, max 2000)." },
             }),
             &["connection", "sql"],
@@ -340,7 +346,7 @@ fn tools() -> Value {
                 "rows": {
                     "type": "array",
                     "items": { "type": "object" },
-                    "description": "Rows as {column: value} objects, all with the same columns. Columns left out take their defaults.",
+                    "description": "Rows as {column: value} objects, all with the same columns. Columns left out take their defaults. For redis: {key, value, type, ttl}, where value is text, an array, or an object; type is string, list, set, hash or zset ({member: score}) and follows from value when left out; ttl is in seconds. For qdrant: points as {id, vector, payload}. Keys and points that exist are refused.",
                 },
             }),
             &["connection", "table", "rows"],
@@ -352,7 +358,7 @@ fn tools() -> Value {
             json!({
                 "connection": connection,
                 "table": table,
-                "set": { "type": "object", "description": "New values as {column: value}." },
+                "set": { "type": "object", "description": "New values as {column: value}. For redis: {value, ttl}; value fits the key's type, sets only the named fields of a hash or zset and replaces anything else, and ttl null removes the expiry. For qdrant: payload fields to set; the others stay." },
                 "where": condition,
             }),
             &["connection", "table", "set", "where"],
@@ -479,28 +485,36 @@ async fn dispatch(app: &AppHandle, name: &str, args: &Value) -> Result<String, S
                 .iter()
                 .map(|row| row.as_object().ok_or("rows must be an array of objects"))
                 .collect::<Result<_, _>>()?;
-            write(&record, insert_sql(&table, &rows)?, "inserted").await
+            if is_sql(&record.driver) {
+                return write(&record, insert_sql(&table, &rows)?, "inserted").await;
+            }
+            check_row_count(&rows)?;
+            let session = Session::open(&record).await?;
+            let count = session.insert(&table.name, &rows).await?;
+            Ok(format!("{count} rows inserted."))
         }
         "update" => {
             let record = connection(app, args, "update", |access| access.update).await?;
             let table = table_ref(&record, required(args, "table")?);
             let set = args["set"].as_object().ok_or("set must be an object")?;
-            write(
-                &record,
-                update_sql(&table, set, required(args, "where")?)?,
-                "updated",
-            )
-            .await
+            let condition = required(args, "where")?;
+            if is_sql(&record.driver) {
+                return write(&record, update_sql(&table, set, condition)?, "updated").await;
+            }
+            let session = Session::open(&record).await?;
+            let count = session.update(&table.name, set, condition).await?;
+            Ok(format!("{count} rows updated."))
         }
         "delete" => {
             let record = connection(app, args, "delete", |access| access.delete).await?;
             let table = table_ref(&record, required(args, "table")?);
-            write(
-                &record,
-                delete_sql(&table, required(args, "where")?)?,
-                "deleted",
-            )
-            .await
+            let condition = required(args, "where")?;
+            if is_sql(&record.driver) {
+                return write(&record, delete_sql(&table, condition)?, "deleted").await;
+            }
+            let session = Session::open(&record).await?;
+            let count = session.delete(&table.name, condition).await?;
+            Ok(format!("{count} rows deleted."))
         }
         other => Err(format!("Unknown tool: {other}")),
     }
@@ -617,14 +631,19 @@ fn literal(value: &Value) -> String {
     }
 }
 
+fn check_row_count(rows: &[&Map<String, Value>]) -> Result<(), String> {
+    if rows.len() > MAX_INSERT_ROWS {
+        return Err(format!("insert at most {MAX_INSERT_ROWS} rows at a time"));
+    }
+    Ok(())
+}
+
 fn insert_sql(table: &TableRef, rows: &[&Map<String, Value>]) -> Result<String, String> {
     let first = rows.first().ok_or("rows is empty")?;
     if first.is_empty() {
         return Err("each row needs at least one column".to_string());
     }
-    if rows.len() > MAX_INSERT_ROWS {
-        return Err(format!("insert at most {MAX_INSERT_ROWS} rows at a time"));
-    }
+    check_row_count(rows)?;
     if rows.iter().any(|row| !row.keys().eq(first.keys())) {
         return Err("every row must have the same columns".to_string());
     }
@@ -741,6 +760,202 @@ mod tests {
         assert!(set_port(app.clone(), busy).await.is_err());
         assert!(status(&app).running.is_none());
         assert!(status(&app).error.is_some());
+    }
+
+    /// Calls a tool on the connection `name`, as an AI client would.
+    async fn call(
+        app: &AppHandle,
+        name: &str,
+        tool: &str,
+        mut args: Value,
+    ) -> Result<Value, String> {
+        args["connection"] = name.into();
+        let answer = call_tool(app, &json!({ "name": tool, "arguments": args })).await?;
+        // The rows, without the note that they were cut.
+        let rows = answer.lines().next().unwrap_or_default();
+        Ok(serde_json::from_str(rows).unwrap_or(Value::String(answer)))
+    }
+
+    /// Saves `record` with every tool allowed, and a read-only twin named `ro`.
+    async fn share(app: &AppHandle, record: DbConnectionRecord) {
+        for (name, read_only) in [("rw", false), ("ro", true)] {
+            let record = DbConnectionRecord {
+                id: String::new(),
+                name: name.to_string(),
+                read_only,
+                mcp: McpAccess {
+                    select: true,
+                    insert: true,
+                    update: true,
+                    delete: true,
+                },
+                ..record.clone()
+            };
+            crate::store::connections::connection_save(record, String::new(), app.state())
+                .await
+                .expect("save");
+        }
+    }
+
+    /// Needs a server; see `redis_browses_keys_and_runs_commands`. Uses database 6.
+    #[tokio::test]
+    async fn redis_takes_every_tool() {
+        let Ok(url) = std::env::var("NOVERDBEE_TEST_REDIS_URL") else {
+            eprintln!("skipped: NOVERDBEE_TEST_REDIS_URL is not set");
+            return;
+        };
+        let (app, _directory) = crate::store::tests::test_app();
+        app.manage(McpState::default());
+        let record = crate::db::tests::url_record(crate::db::DRIVER_REDIS, &url);
+        share(&app, record).await;
+        let rw = |tool: &'static str, args: Value| call(&app, "rw", tool, args);
+        let read = |command: &str| rw("select", json!({ "sql": format!("SELECT 6\n{command}") }));
+        let insert = |rows: Value| rw("insert", json!({ "table": "db6", "rows": rows }));
+        let update = |key: &str, set: Value| {
+            rw(
+                "update",
+                json!({ "table": "db6", "set": set, "where": key }),
+            )
+        };
+        let delete = |key: &str| rw("delete", json!({ "table": "db6", "where": key }));
+
+        delete("*").await.expect("empty");
+        let rows = json!([
+            { "key": "s", "value": "a b", "ttl": 100 },
+            { "key": "n", "value": 5 },
+            { "key": "h", "value": { "name": "ann", "age": 30 } },
+            { "key": "l", "value": ["x", "y"], "ttl": 100 },
+            { "key": "z", "type": "zset", "value": { "low": 1.5 } },
+            { "key": "t:1", "type": "set", "value": ["m"] },
+            { "key": "t:2", "type": "set", "value": ["m"] },
+        ]);
+        assert_eq!(insert(rows).await.expect("insert"), "7 rows inserted.");
+        // All or nothing, and never over a key that exists.
+        let rows = json!([{ "key": "new", "value": 1 }, { "key": "s", "value": 1 }]);
+        assert!(insert(rows).await.unwrap_err().contains("exist already"));
+        for row in [
+            json!({ "key": "new", "value": [] }),
+            json!({ "key": "new", "value": null }),
+            json!({ "key": "new", "value": 1, "ttl": 0 }),
+            json!({ "key": "new", "value": 1, "tll": 5 }),
+            json!({ "key": "new", "value": { "a": "b" }, "type": "zset" }),
+            json!({ "key": "new", "value": 1, "type": "stream" }),
+        ] {
+            assert!(insert(json!([row])).await.is_err(), "{row}");
+        }
+        let exists = read("EXISTS new").await.expect("exists");
+        assert_eq!(exists, json!([{ "result": 0 }]), "numbers stay numbers");
+
+        // The TTL stays, and so do the fields that are not named.
+        let updated = update("s", json!({ "value": "c" })).await;
+        assert_eq!(updated.expect("update"), "1 rows updated.");
+        assert_eq!(read("GET s").await.expect("s"), json!([{ "result": "c" }]));
+        update("l", json!({ "value": ["q"] })).await.expect("list");
+        assert_eq!(
+            read("LRANGE l 0 -1").await.expect("l"),
+            json!([{ "result": "q" }])
+        );
+        for key in ["s", "l"] {
+            let ttl = read(&format!("TTL {key}")).await.expect("ttl");
+            assert!(ttl[0]["result"].as_i64() > Some(90), "{key}: {ttl}");
+        }
+        update("h", json!({ "value": { "age": 31 }, "ttl": 50 }))
+            .await
+            .expect("hash");
+        assert_eq!(
+            read("HGETALL h").await.expect("h"),
+            json!([{ "field": "name", "value": "ann" }, { "field": "age", "value": "31" }])
+        );
+        update("h", json!({ "ttl": null })).await.expect("persist");
+        assert_eq!(read("TTL h").await.expect("ttl"), json!([{ "result": -1 }]));
+        // One key that does not fit leaves the others as they were.
+        assert!(update("*", json!({ "value": "over" })).await.is_err());
+        assert_eq!(read("GET s").await.expect("s"), json!([{ "result": "c" }]));
+        let missing = update("nothing", json!({ "value": 1 })).await;
+        assert_eq!(missing.expect("no key"), "0 rows updated.");
+
+        // A condition in SQL is a key that does not exist, not every key.
+        assert_eq!(delete("1=1").await.expect("sql"), "0 rows deleted.");
+        assert_eq!(delete("t:*").await.expect("glob"), "2 rows deleted.");
+        assert_eq!(
+            read("DBSIZE").await.expect("size"),
+            json!([{ "result": 5 }])
+        );
+        assert!(read("KEYS *").await.unwrap_err().contains("SCAN"));
+        assert!(read("DEL s").await.unwrap_err().contains("not a read"));
+        let target = json!({ "table": "db6", "where": "*" });
+        let refused = call(&app, "ro", "delete", target).await;
+        assert!(refused.unwrap_err().contains("does not allow"));
+        assert_eq!(delete("*").await.expect("empty"), "5 rows deleted.");
+    }
+
+    /// Needs a server; see `qdrant_browses_points_and_runs_requests`.
+    #[tokio::test]
+    async fn qdrant_takes_every_tool() {
+        let Ok(url) = std::env::var("NOVERDBEE_TEST_QDRANT_URL") else {
+            eprintln!("skipped: NOVERDBEE_TEST_QDRANT_URL is not set");
+            return;
+        };
+        let (app, _directory) = crate::store::tests::test_app();
+        app.manage(McpState::default());
+        let record = crate::db::tests::url_record(crate::db::DRIVER_QDRANT, &url);
+        let session = Session::open(&record).await.expect("connect");
+        share(&app, record).await;
+        let table = format!("noverdbee mcp {}", std::process::id());
+        let path = format!("/collections/{}", table.replace(' ', "%20"));
+        let body = r#"{"vectors":{"size":2,"distance":"Dot"}}"#;
+        session.run(format!("PUT {path}\n{body}")).await;
+
+        let rw = |tool: &'static str, args: Value| call(&app, "rw", tool, args);
+        let insert = |rows: Value| rw("insert", json!({ "table": table, "rows": rows }));
+        let update = |set: Value, filter: &str| {
+            rw(
+                "update",
+                json!({ "table": table, "set": set, "where": filter }),
+            )
+        };
+        let delete = |filter: &str| rw("delete", json!({ "table": table, "where": filter }));
+        let points = || async {
+            let sql = format!("POST {path}/points/scroll\n{{}}");
+            let answer = rw("select", json!({ "sql": sql })).await.expect("scroll");
+            answer[0]["points"].clone()
+        };
+
+        let rows = json!([
+            { "id": 1, "vector": [1, 0], "payload": { "city": "Oslo", "pop": 7 } },
+            { "id": 2, "vector": [0, 1] },
+        ]);
+        assert_eq!(insert(rows).await.expect("insert"), "2 rows inserted.");
+        let rows = json!([{ "id": 3, "vector": [1, 1] }, { "id": 1, "vector": [1, 1] }]);
+        assert!(insert(rows).await.unwrap_err().contains("exist already"));
+        for row in [
+            json!({ "vector": [1, 1] }),
+            json!({ "id": 3, "vector": [1, 1], "city": "Rome" }),
+            json!({ "id": 3, "vector": [1, 1, 1] }),
+        ] {
+            assert!(insert(json!([row])).await.is_err(), "{row}");
+        }
+        let updated = update(json!({ "city": "Rome" }), r#"{"must":[{"has_id":[1]}]}"#).await;
+        assert_eq!(updated.expect("update"), "1 rows updated.");
+        assert_eq!(
+            points().await,
+            json!([
+                { "id": 1, "payload": { "city": "Rome", "pop": 7 } },
+                { "id": 2, "payload": {} },
+            ])
+        );
+
+        for filter in ["1=1", r#"{"must":[]}"#, r#"{"id":1}"#] {
+            assert!(delete(filter).await.is_err(), "{filter}");
+        }
+        let target = json!({ "table": table, "where": "{}" });
+        let refused = call(&app, "ro", "delete", target).await;
+        assert!(refused.unwrap_err().contains("does not allow"));
+        assert_eq!(points().await.as_array().map(Vec::len), Some(2));
+        let deleted = delete(r#"{"must":[{"key":"city","match":{"value":"Rome"}}]}"#).await;
+        assert_eq!(deleted.expect("delete"), "1 rows deleted.");
+        assert_eq!(delete("{}").await.expect("all"), "1 rows deleted.");
+        session.run(format!("DELETE {path}")).await;
     }
 
     #[test]
