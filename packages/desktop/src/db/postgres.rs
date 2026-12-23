@@ -229,7 +229,8 @@ impl PostgresSession {
     pub async fn tables(&self) -> Result<Vec<TableInfo>, String> {
         let listed = self
             .rows(
-                "SELECT c.table_schema, c.table_name, t.table_type, c.column_name, c.data_type, \
+                "SELECT c.table_schema, c.table_name, t.table_type, c.column_name, \
+                        c.data_type || coalesce('(' || c.character_maximum_length || ')', ''), \
                         c.is_nullable, c.column_default, \
                         EXISTS (SELECT 1 FROM information_schema.table_constraints tc \
                                 JOIN information_schema.key_column_usage k \

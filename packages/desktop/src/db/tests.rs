@@ -232,14 +232,15 @@ async fn postgres_runs_lists_edits_and_points_at_errors() {
             "DROP SCHEMA IF EXISTS {schema} CASCADE;
              CREATE SCHEMA {schema};
              CREATE TABLE {schema}.notes (id serial PRIMARY KEY, body text, score numeric NOT NULL DEFAULT 0);
+             CREATE TABLE {schema}.codes (id varchar(21) PRIMARY KEY);
              INSERT INTO {schema}.notes (body, score) VALUES ('first', 1.5), (NULL, 20);
              SELECT id, body, score FROM {schema}.notes ORDER BY id;"
         ))
         .await;
-    assert_eq!(results.len(), 5, "{results:?}");
-    assert_eq!(results[3].outcome, Outcome::Affected(2));
-    let Outcome::Rows(result) = &results[4].outcome else {
-        panic!("expected rows, got {:?}", results[4].outcome);
+    assert_eq!(results.len(), 6, "{results:?}");
+    assert_eq!(results[4].outcome, Outcome::Affected(2));
+    let Outcome::Rows(result) = &results[5].outcome else {
+        panic!("expected rows, got {:?}", results[5].outcome);
     };
     let numeric: Vec<bool> = result.columns.iter().map(|column| column.numeric).collect();
     assert_eq!(numeric, [true, false, true]);
@@ -261,6 +262,11 @@ async fn postgres_runs_lists_edits_and_points_at_errors() {
         .find(|info| info.table == table)
         .expect("the new table is listed");
     assert_eq!(info.kind, ObjectKind::Table);
+    let codes = tables
+        .iter()
+        .find(|info| info.table.schema.as_ref() == Some(&schema) && info.table.name == "codes")
+        .expect("the other table is listed");
+    assert_eq!(codes.columns[0].type_name, "character varying(21)");
     let keys: Vec<bool> = info
         .columns
         .iter()

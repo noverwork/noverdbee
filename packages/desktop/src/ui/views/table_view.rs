@@ -169,6 +169,32 @@ fn now_as(type_name: &str, now: chrono::DateTime<chrono::Utc>) -> Value {
     ))
 }
 
+/// The length of a nanoid unless its author chose another.
+const NANOID_LENGTH: usize = 21;
+
+/// Whether a column looks like it holds nanoids: all its values are as long as
+/// one, or it has none yet and is declared that long, as in `varchar(21)`.
+fn holds_nanoids<'a>(type_name: &str, values: impl Iterator<Item = &'a str>) -> bool {
+    let mut values = values.peekable();
+    if values.peek().is_none() {
+        let name = type_name.to_lowercase();
+        return name.contains("char") && name.ends_with(&format!("({NANOID_LENGTH})"));
+    }
+    values.all(|value| value.len() == NANOID_LENGTH)
+}
+
+fn nanoid() -> String {
+    const ALPHABET: &[u8; 64] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_-";
+    let (first, second) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+    [first.as_bytes(), second.as_bytes()]
+        .into_iter()
+        // Byte 6 holds the UUID version; the low six bits of the others are random.
+        .flat_map(|bytes| bytes[..6].iter().chain(&bytes[7..]))
+        .take(NANOID_LENGTH)
+        .map(|byte| char::from(ALPHABET[usize::from(byte & 63)]))
+        .collect()
+}
+
 /// Why a save must be rolled back, if it must. Every staged statement has to
 /// change exactly the one row it was written for.
 fn save_failure(results: &[StatementResult], expected: usize) -> Option<String> {
@@ -461,6 +487,15 @@ impl TableDelegate for EditGrid {
         let times = cells
             .iter()
             .all(|&(_, column)| now_as(&self.columns[column].type_name, now).is_some());
+        // A time can be written in as many characters as a nanoid.
+        let nanoids = !times
+            && cells.iter().all(|&(_, column)| {
+                let values = self.rows.iter().filter_map(|row| row.values.get(column));
+                holds_nanoids(
+                    &self.columns[column].type_name,
+                    values.filter_map(|value| value.as_deref()),
+                )
+            });
         let change = |grid: WeakEntity<TableState<Self>>, apply: Box<dyn Fn(&mut Self)>| {
             move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
                 let _ = grid.update(cx, |grid, cx| {
@@ -478,6 +513,7 @@ impl TableDelegate for EditGrid {
         menu.separator()
             .when(!cells.is_empty() && delete, |menu| {
                 let time_cells = times.then(|| cells.clone());
+                let nanoid_cells = nanoids.then(|| cells.clone());
                 menu.when_some(time_cells, |menu, cells| {
                     menu.item(PopupMenuItem::new(t("Set to now")).on_click(change(
                         grid.clone(),
@@ -485,6 +521,12 @@ impl TableDelegate for EditGrid {
                             let now = chrono::Utc::now();
                             this.set_cells(&cells, |column| now_as(&column.type_name, now));
                         }),
+                    )))
+                })
+                .when_some(nanoid_cells, |menu, cells| {
+                    menu.item(PopupMenuItem::new(t("Generate nanoid")).on_click(change(
+                        grid.clone(),
+                        Box::new(move |this| this.set_cells(&cells, |_| Some(nanoid()))),
                     )))
                 })
                 .item(PopupMenuItem::new(t("Set NULL")).on_click(change(
@@ -1632,7 +1674,9 @@ impl Render for TableView {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: that would pull in GPUI's own `test` attribute.
-    use super::{imported_rows, now_as, save_failure, statements, Row, RowState};
+    use super::{
+        holds_nanoids, imported_rows, nanoid, now_as, save_failure, statements, Row, RowState,
+    };
     use crate::db::{Outcome, StatementResult, TableRef};
     use std::collections::HashMap;
     use std::time::Duration;
@@ -1704,6 +1748,25 @@ mod tests {
         ] {
             assert_eq!(now_as(type_name, now).as_deref(), expected, "{type_name}");
         }
+    }
+
+    #[test]
+    fn nanoid_columns_are_told_by_length() {
+        let (one, other) = (nanoid(), nanoid());
+        assert_ne!(one, other);
+        assert!(one
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_-".contains(c)));
+        let holds =
+            |type_name: &str, values: &[&str]| holds_nanoids(type_name, values.iter().copied());
+        assert!(holds("text", &[&one, &other]));
+        assert!(!holds("text", &[&one, "short"]));
+        // The values say more than the declared length.
+        assert!(!holds("varchar(21)", &["0912345678"]));
+        assert!(holds("character varying(21)", &[]));
+        assert!(holds("VARCHAR(21)", &[]));
+        assert!(!holds("varchar(210)", &[]));
+        assert!(!holds("text", &[]));
     }
 
     #[test]
